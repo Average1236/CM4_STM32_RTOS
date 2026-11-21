@@ -3,11 +3,12 @@
     "configurePresets": [
         {
             "name": "default",
-            "hidden": true,
+            "displayName": "Default (Debug)",
             "generator": "Ninja",
-            "binaryDir": "${sourceDir}/build/${presetName}",
+            "binaryDir": "${sourceDir}/build/Debug",
 		    "toolchainFile": "${sourceDir}/cmake/gcc-arm-none-eabi.cmake",
             "cacheVariables": {
+                "CMAKE_BUILD_TYPE": "Debug"
             }
         },
         {
@@ -20,12 +21,17 @@
         {
             "name": "Release",
             "inherits": "default",
+            "binaryDir": "${sourceDir}/build/Release",
             "cacheVariables": {
                 "CMAKE_BUILD_TYPE": "Release"
             }
         }
     ],
     "buildPresets": [
+        {
+            "name": "default",
+            "configurePreset": "default"
+        },
         {
             "name": "Debug",
             "configurePreset": "Debug"
