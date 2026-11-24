@@ -22,6 +22,8 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(KUN2_CONTROL_TIMING "Collect control-loop cycle counts for on-target profiling" OFF)
+
 add_subdirectory(Board)
 
 file(GLOB TASK_SOURCES CONFIGURE_DEPENDS
@@ -75,6 +77,9 @@ set(MOTION_SOURCES
 )
 
 if(TARGET CM4_stm32_RTOS)
+    if(KUN2_CONTROL_TIMING)
+        target_compile_definitions(CM4_stm32_RTOS PRIVATE KUN2_CONTROL_TIMING=1)
+    endif()
     target_sources(CM4_stm32_RTOS PRIVATE
         ${TASK_SOURCES}
         ${TASK_HEADERS}

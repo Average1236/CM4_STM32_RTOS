@@ -101,7 +101,9 @@ const osThreadAttr_t ImuRxTask_attributes = {
 osThreadId_t SpiExchangeTaskHandle;
 const osThreadAttr_t SpiExchangeTask_attributes = {
   .name = "SpiExchangeTask",
-  .stack_size = 512 * 4,
+  /* Motion V2 config/command decoding needs > 3 KB in Debug (-O0).
+     Reserve room for nested calls and the saved task context as well. */
+  .stack_size = 2048 * 4,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for HealthTask */

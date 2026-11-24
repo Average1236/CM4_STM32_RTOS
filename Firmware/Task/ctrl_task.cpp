@@ -39,6 +39,43 @@ volatile uint32_t tx_cmd_sent_count = 0;
 volatile uint32_t tx_cmd_drop_count = 0;
 volatile uint32_t ctrl_dt_us_debug = 0;
 
+#if defined(KUN2_CONTROL_TIMING)
+// Diagnostic-only wall-time measurements, including IRQ/preemption and mutex
+// waits. TIM2 wraps every control period and cannot measure deadline overruns.
+// Keep the debugger connected while collecting: it may disable DWT on detach.
+struct ControlTimingMetric {
+    uint64_t total_cycles;
+    uint32_t samples;
+    uint32_t last_cycles;
+    uint32_t min_cycles;
+    uint32_t max_cycles;
+    uint32_t over_budget_count;
+    uint32_t reserved;
+};
+
+struct ControlTimingStats {
+    uint32_t version;
+    uint32_t sequence;  // even and unchanged before/after a read = stable sample
+    uint32_t clock_hz;
+    uint32_t budget_cycles;
+    ControlTimingMetric loop;
+    ControlTimingMetric motion;
+    ControlTimingMetric can;
+    ControlTimingMetric period;
+};
+
+volatile ControlTimingStats ctrl_timing = {};
+
+static void record_control_timing(volatile ControlTimingMetric& metric, uint32_t cycles) {
+    metric.total_cycles += cycles;
+    metric.last_cycles = cycles;
+    if (metric.samples == 0 || cycles < metric.min_cycles) metric.min_cycles = cycles;
+    if (cycles > metric.max_cycles) metric.max_cycles = cycles;
+    if (cycles > ctrl_timing.budget_cycles) ++metric.over_budget_count;
+    ++metric.samples;
+}
+#endif
+
 void motor_init() {
     volatile uint8_t i;
     for (i = 0; i < 4; ++i) {
@@ -90,8 +127,24 @@ void StartCrtlTask(void *argument) {
     uint32_t last_heartbeat_count = 0;
     uint8_t last_dribbler_mode = 0;
 
+#if defined(KUN2_CONTROL_TIMING)
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    ctrl_timing.version = 1;
+    ctrl_timing.clock_hz = SystemCoreClock;
+    ctrl_timing.budget_cycles = static_cast<uint32_t>(
+        static_cast<uint64_t>(SystemCoreClock) * TIM2_PERIOD_CLOCKS / 1000000u);
+    uint32_t timing_previous_start = 0;
+    bool timing_has_previous = false;
+#endif
+
     for(;;) {
         if (osSemaphoreAcquire(sem_ctrl_triggerHandle, osWaitForever) == osOK) {
+#if defined(KUN2_CONTROL_TIMING)
+            const uint32_t timing_start = DWT->CYCCNT;
+            uint32_t timing_motion = 0;
+            uint32_t timing_can = 0;
+#endif
             ctrl_start_tick = TIM2->CNT;
 
             const uint32_t ctrl_now = TIM13->CNT;
@@ -105,7 +158,13 @@ void StartCrtlTask(void *argument) {
 
             // Acquire robot state mutex
             if (osMutexAcquire(mtx_robot_stateHandle, 10) == osOK) {
+#if defined(KUN2_CONTROL_TIMING)
+                const uint32_t timing_motion_start = DWT->CYCCNT;
+#endif
                 robot.update_motion_v2(motion_now_us());
+#if defined(KUN2_CONTROL_TIMING)
+                timing_motion = DWT->CYCCNT - timing_motion_start;
+#endif
 
                 // ============ Dribbler: Stage A – Sensor Input ============
                 robot.infra_voltage = robot.dribbler.infra_voltage_raw;
@@ -286,6 +345,9 @@ void StartCrtlTask(void *argument) {
                     }
                 }
 
+#if defined(KUN2_CONTROL_TIMING)
+                const uint32_t timing_can_start = DWT->CYCCNT;
+#endif
                 if (osSemaphoreAcquire(sem_can_txHandle, 10) == osOK) {
                     // Send dribbler pending messages (state transitions, only when enabled)
                     if (dribbler_enabled) {
@@ -348,6 +410,9 @@ void StartCrtlTask(void *argument) {
                     tx_rr_start = (tx_rr_start + 1) & 0x03;
                     osSemaphoreRelease(sem_can_txHandle);
                 }
+#if defined(KUN2_CONTROL_TIMING)
+                timing_can = DWT->CYCCNT - timing_can_start;
+#endif
 
                 // Release mutex
                 osMutexRelease(mtx_robot_stateHandle);
@@ -356,6 +421,21 @@ void StartCrtlTask(void *argument) {
             ctrl_end_tick = TIM2->CNT;
             // Control loop execution time can be monitored here
             exec_time_us = (ctrl_end_tick >= ctrl_start_tick) ? (ctrl_end_tick - ctrl_start_tick) : (0xFFFFFFFF - ctrl_start_tick + ctrl_end_tick);
+#if defined(KUN2_CONTROL_TIMING)
+            const uint32_t timing_elapsed = DWT->CYCCNT - timing_start;
+            ++ctrl_timing.sequence;
+            __DMB();
+            record_control_timing(ctrl_timing.loop, timing_elapsed);
+            record_control_timing(ctrl_timing.motion, timing_motion);
+            record_control_timing(ctrl_timing.can, timing_can);
+            if (timing_has_previous) {
+                record_control_timing(ctrl_timing.period, timing_start - timing_previous_start);
+            }
+            timing_previous_start = timing_start;
+            timing_has_previous = true;
+            __DMB();
+            ++ctrl_timing.sequence;
+#endif
         }
     }
 }
