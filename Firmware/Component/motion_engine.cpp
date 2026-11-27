@@ -13,7 +13,13 @@ void MotionEngine::configure(const motion::MotionConfigV2& config,
     config_ = config;
     imu_config_ = imu_config;
     spi_watchdog_enabled_ = enable_spi_watchdog;
+    plan_peer_ = false;
+    plan_declaration_pending_ = false;
+    plan_reply_turn_ = true;
+    stop_probe_waits_for_control_ = false;
+    plan_receipt_ = {};
     core_.configure(config_, imu_config_);
+    core_.setAsyncPlanning(plan_clock_ != nullptr);
     core_.setSpiWatchdogEnabled(spi_watchdog_enabled_);
     core_.reset(motion::Pose2{}, now_us);
     control_ = motion::ControllerOutput{};
@@ -33,6 +39,8 @@ void MotionEngine::configure(const motion::MotionConfigV2& config,
 }
 
 void MotionEngine::reset(motion::TimeUs now_us) {
+    stop_probe_waits_for_control_ = false;
+    plan_receipt_ = {};
     core_.reset(motion::Pose2{}, now_us);
     control_ = motion::ControllerOutput{};
     last_spi_frame_us_ = now_us;
@@ -70,14 +78,14 @@ void MotionEngine::mapCommandTimes(motion::MotionCommandV2* command,
 }
 
 bool MotionEngine::handleCommandFrame(const std::uint8_t* frame,
-                                      motion::TimeUs now_us) {
+                                      motion::TimeUs now_us, motion::TimeUs board_rx_us) {
     motion::MotionCommandV2 command;
     motion::VisionObservationV2 vision;
     bool has_vision = false;
     motion::MatchExecutionExtension extension;
     const bool match_enabled = match_execution_.enabled();
-    if (match_enabled) {
-        // Match mode: the trailing extension is part of the frame; a malformed
+    if (match_enabled || plan_clock_) {
+        // Negotiated mode: the trailing extension is part of the frame; a malformed
         // tail rejects the whole frame instead of being partially applied.
         if (!motion::decodeCommandFrame(frame, &command, &vision, &has_vision,
                                         &extension)) {
@@ -87,6 +95,30 @@ bool MotionEngine::handleCommandFrame(const std::uint8_t* frame,
     } else if (!motion::decodeCommandFrame(frame, &command, &vision, &has_vision)) {
         ++crc_errors_;
         return false;
+    }
+    const bool previously_negotiated = plan_peer_;
+    if (plan_clock_ && extension.capability.present &&
+        (extension.capability.capability_bits & motion::kPlanHandoffCapability)) {
+        plan_peer_ = true;
+        plan_declaration_pending_ = true;
+    }
+    if (command.plan_request.present) {
+        if (!plan_clock_ || !previously_negotiated) {
+            // A restarted board must negotiate again before accepting a reservation.
+            command.enable = false;
+            command.kick_requested = false;
+            command.dribble_power = 0;
+            command.plan_request = {};
+        } else {
+            if (!plan_receipt_.present || echo_session_ != command.session_id ||
+                command.plan_request.host_tx_us > plan_receipt_.host_tx_us) {
+                echo_session_ = command.session_id;
+                plan_receipt_.host_tx_us = command.plan_request.host_tx_us;
+                plan_receipt_.board_rx_us = board_rx_us;
+            }
+            plan_receipt_.present = true;
+            plan_declaration_pending_ = false;
+        }
     }
     mapCommandTimes(&command, &vision, &has_vision, now_us);
     command.received_time_us = now_us;
@@ -104,7 +136,18 @@ bool MotionEngine::handleCommandFrame(const std::uint8_t* frame,
         match_execution_.observePeerCapabilities(extension.capability.capability_bits,
                                                  now_us);
     }
+    const bool stop_probe = command.plan_request.present && !command.enable &&
+                            !command.plan_request.activate_board_us;
+    const auto& prior = core_.activeCommand();
+    const bool same_stop = !prior.enable && prior.plan_request.present &&
+                           !prior.plan_request.activate_board_us && prior.session_id == command.session_id;
+    if (stop_probe && (!same_stop || stop_probe_waits_for_control_)) {
+        stop_probe_session_ = command.session_id;
+        stop_probe_waits_for_control_ = true;
+    }
     if (core_.submitCommand(command, now_us)) {
+        if (!stop_probe) stop_probe_waits_for_control_ = false;
+        if (!command.plan_request.present) plan_receipt_ = {};
         const bool same_identity = kick_seen_ &&
             command.session_id == last_kick_session_ &&
             command.kick_sequence == last_kick_sequence_;
@@ -112,6 +155,7 @@ bool MotionEngine::handleCommandFrame(const std::uint8_t* frame,
         if (new_event) {
             last_kick_session_ = command.session_id;
             last_kick_sequence_ = command.kick_sequence;
+            last_kick_plan_epoch_ = command.plan_request.present ? command.trajectory_epoch : 0;
             kick_event_time_us_ = command.generated_time_us;
             kick_seen_ = true;
             kick_consumed_ = false;
@@ -131,7 +175,7 @@ bool MotionEngine::handleCommandFrame(const std::uint8_t* frame,
 }
 
 bool MotionEngine::onSpiFrame(const std::uint8_t* rx_frame, std::uint8_t* tx_frame,
-                              motion::TimeUs now_us) {
+                              motion::TimeUs now_us, motion::TimeUs board_rx_us) {
     bool ok = false;
     // Capability timeout: a pending startup handshake that never observes the
     // peer declaration reports match_execution_not_supported instead of
@@ -161,7 +205,7 @@ bool MotionEngine::onSpiFrame(const std::uint8_t* rx_frame, std::uint8_t* tx_fra
                 }
                 ++config_frames_;
             } else if (header.type == motion::FrameType::kCommand) {
-                ok = handleCommandFrame(rx_frame, now_us);
+                ok = handleCommandFrame(rx_frame, now_us, board_rx_us ? board_rx_us : now_us);
             } else {
                 ++crc_errors_;
             }
@@ -198,9 +242,15 @@ void MotionEngine::encodeFeedback(std::uint8_t* frame, motion::TimeUs now_us) {
     if (frame == nullptr) return;
     motion::MotionFeedbackV2 feedback = core_.feedback();
     feedback.feedback_time_us = now_us;
+    // The SPI ACK identifies the latest command; trajectory identity and
+    // activity come from the control snapshot. A new session cannot inherit
+    // the previous session's running trajectory before its first control tick.
+    if (feedback.session_id != core_.activeCommand().session_id) {
+        feedback.trajectory_epoch = 0;
+        feedback.trajectory_active = false;
+    }
     feedback.session_id = core_.activeCommand().session_id;
     feedback.executed_sequence = core_.lastCommandSequence();
-    feedback.trajectory_epoch = core_.activeEpoch();
     feedback.safety = core_.safety();
     feedback.battery_voltage = battery_voltage_;
     feedback.capacitance_voltage = capacitance_voltage_;
@@ -209,7 +259,11 @@ void MotionEngine::encodeFeedback(std::uint8_t* frame, motion::TimeUs now_us) {
     for (int i = 0; i < 4; ++i) feedback.wheel_encoder[i] = wheel_encoder_[i];
 
     motion::MatchExecutionExtension extension;
-    if (match_execution_.enabled()) {
+    const bool plan_pending = plan_peer_ && (plan_declaration_pending_ ||
+                              (plan_receipt_.present && !stop_probe_waits_for_control_));
+    const bool send_plan = plan_pending && (plan_reply_turn_ || !match_execution_.enabled());
+    if (plan_pending) plan_reply_turn_ = !plan_reply_turn_;
+    if (match_execution_.enabled() && !send_plan) {
         // One retransmission per feedback frame until the event is ACKed; the
         // capability declaration uses the remaining frames so the handshake
         // always completes even if early frames are lost.
@@ -229,7 +283,42 @@ void MotionEngine::encodeFeedback(std::uint8_t* frame, motion::TimeUs now_us) {
             last_kick_execution_feedback_ = extension.feedback;
         }
     }
+    if (send_plan && plan_declaration_pending_) {
+        feedback.match_capability = match_execution_.declaration(world_session_id_);
+        feedback.match_capability.present = true;
+        if (!match_execution_.enabled()) feedback.match_capability.capability_bits = 0;
+        feedback.match_capability.capability_bits |= motion::kPlanHandoffCapability;
+    } else if (send_plan) {
+        feedback.plan_receipt = plan_receipt_;
+        // The wire codec stores T3 in the frame header.
+        feedback.feedback_time_us = plan_clock_();
+        feedback.plan_receipt.board_tx_us = feedback.feedback_time_us;
+    }
     motion::encodeFeedbackFrame(feedback, frame);
+}
+
+void MotionEngine::enablePlanHandoff(motion::TimeUs (*board_clock)()) {
+    plan_clock_ = board_clock;
+    core_.setAsyncPlanning(board_clock != nullptr);
+}
+
+void MotionEngine::notePlanControlOutput(std::uint8_t can_mask) {
+    if (!plan_peer_ || !plan_receipt_.present) return;
+    const auto state = core_.planState();
+    const auto epoch = core_.reportedPlanEpoch();
+    const auto& command = core_.activeCommand();
+    const auto session = command.session_id;
+    if (stop_probe_waits_for_control_ && session == stop_probe_session_ && state == 0 && !command.enable &&
+        command.plan_request.present && !command.plan_request.activate_board_us)
+        stop_probe_waits_for_control_ = false;
+    const auto first_control = state == 2 ? core_.planActivationTime() : 0;
+    if (state == 2 && plan_receipt_.state == state && plan_receipt_.session_id == session &&
+        plan_receipt_.trajectory_epoch == epoch && plan_receipt_.first_control_us == first_control) return;
+    plan_receipt_.state = state;
+    plan_receipt_.session_id = session;
+    plan_receipt_.trajectory_epoch = epoch;
+    plan_receipt_.first_control_us = first_control;
+    plan_receipt_.can_mask = state == 2 ? can_mask : 0;
 }
 
 void MotionEngine::setMatchExecutionEnabled(bool enabled) {
@@ -427,8 +516,14 @@ bool MotionEngine::motorsEnabled() const {
            core_.safety() == motion::SafetyState::kLocalizationBrake;
 }
 
+bool MotionEngine::planAllowsAuxiliary() const {
+    const auto& command = core_.activeCommand();
+    return !command.plan_request.present ||
+           (core_.planState() == 2 && core_.appliedPlanEpoch() == command.trajectory_epoch);
+}
+
 bool MotionEngine::dribbleAllowed() const {
-    return core_.safety() == motion::SafetyState::kReady && core_.commandActive() &&
+    return core_.safety() == motion::SafetyState::kReady && core_.commandActive() && planAllowsAuxiliary() &&
            core_.estimate().quality == motion::LocalizationQuality::kGood;
 }
 
@@ -439,6 +534,13 @@ bool MotionEngine::kickAllowed(motion::TimeUs now_us) {
         return false;
     }
     const motion::MotionCommandV2& command = core_.activeCommand();
+    if (!planAllowsAuxiliary()) {
+        if (core_.planState() == 3 && core_.reportedPlanEpoch() == command.trajectory_epoch)
+            kick_consumed_ = true;
+        return false;
+    }
+    if (last_kick_plan_epoch_ && (!command.plan_request.present ||
+                                  command.trajectory_epoch != last_kick_plan_epoch_)) return false;
     const motion::TimeUs valid_for = command.kick_valid_for_us != 0
         ? command.kick_valid_for_us : motion::secondsToUs(0.1f);
     if (!command.kick_requested || !kick_seen_ || kick_consumed_ ||

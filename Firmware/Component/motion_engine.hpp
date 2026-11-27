@@ -34,7 +34,10 @@ public:
     // is the feedback frame clocked back in the same transfer.  No additional
     // exchange or control cycle is waited for.
     bool onSpiFrame(const std::uint8_t* rx_frame, std::uint8_t* tx_frame,
-                    motion::TimeUs now_us);
+                    motion::TimeUs now_us, motion::TimeUs board_rx_us = 0);
+    // Installed by platforms with a preemptible planner and a board-local clock.
+    void enablePlanHandoff(motion::TimeUs (*board_clock)());
+    void notePlanControlOutput(std::uint8_t can_mask);
     bool applyConfigFrame(const std::uint8_t* frame, motion::TimeUs now_us);
 
     void step(motion::TimeUs now_us, motion::ControllerOutput* control);
@@ -111,11 +114,13 @@ public:
     std::uint32_t configFrames() const { return config_frames_; }
 
 private:
-    bool handleCommandFrame(const std::uint8_t* frame, motion::TimeUs now_us);
+    bool handleCommandFrame(const std::uint8_t* frame, motion::TimeUs now_us,
+                            motion::TimeUs board_rx_us);
     void mapCommandTimes(motion::MotionCommandV2* command,
                          motion::VisionObservationV2* vision, bool* has_vision,
                          motion::TimeUs now_us);
     void encodeFeedback(std::uint8_t* frame, motion::TimeUs now_us);
+    bool planAllowsAuxiliary() const;
 
     // Match execution state machine internals.
     struct PendingKick {
@@ -143,6 +148,7 @@ private:
     std::uint32_t config_frames_ = 0;
     std::uint32_t last_kick_sequence_ = 0;
     std::uint32_t last_kick_session_ = 0;
+    std::uint32_t last_kick_plan_epoch_ = 0;
     motion::TimeUs kick_event_time_us_ = 0;
     bool kick_seen_ = false;
     bool kick_consumed_ = false;
@@ -154,6 +160,14 @@ private:
     bool have_imu_ = false;
     std::int16_t wheel_encoder_[4] = {0, 0, 0, 0};
 
+    motion::TimeUs (*plan_clock_)() = nullptr;
+    bool plan_peer_ = false;
+    std::uint32_t echo_session_ = 0;
+    bool plan_declaration_pending_ = false;
+    bool plan_reply_turn_ = true;
+    bool stop_probe_waits_for_control_ = false;
+    std::uint32_t stop_probe_session_ = 0;
+    decltype(motion::MotionFeedbackV2::plan_receipt) plan_receipt_{};
     motion::MatchExecutionNegotiator match_execution_;
     std::uint32_t world_session_id_ = 0;
     std::uint32_t placement_generation_ = 0;
